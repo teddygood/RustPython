@@ -1,4 +1,6 @@
+import copy
 import operator
+import pickle
 
 from testutils import assert_raises
 
@@ -805,3 +807,41 @@ RenamedSet.__name__ = "set"
 assert repr(renamed_set) == "set({1})"
 RenamedSet.__name__ = "RenamedAgain"
 assert repr(renamed_set) == "RenamedAgain({1})"
+
+
+# Deleted table entries before and after the position do not count as items.
+sparse = set(range(5))
+sparse.remove(0)
+sparse.remove(4)
+sparse_iter = iter(sparse)
+assert operator.length_hint(sparse_iter) == len(sparse)
+remaining = sorted(sparse - {next(sparse_iter)})
+assert operator.length_hint(sparse_iter) == len(remaining)
+assert sorted(copy.copy(sparse_iter)) == remaining
+for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+    assert sorted(pickle.loads(pickle.dumps(sparse_iter, protocol))) == remaining
+assert sorted(next(sparse_iter) for _ in remaining) == remaining
+assert operator.length_hint(sparse_iter) == 0
+assert_raises(StopIteration, next, sparse_iter)
+assert operator.length_hint(sparse_iter) == 0
+assert list(pickle.loads(pickle.dumps(sparse_iter))) == []
+
+# Rebuilding the set can move deleted entries while preserving its table size.
+rebuilt = set(range(3))
+rebuilt.remove(0)
+rebuilt_iter = iter(rebuilt)
+next(rebuilt_iter)
+rebuilt.clear()
+rebuilt.update(range(3))
+rebuilt.remove(2)
+copied = sorted(copy.copy(rebuilt_iter))
+unpickled = sorted(pickle.loads(pickle.dumps(rebuilt_iter)))
+remaining = sorted(rebuilt_iter)
+assert copied == remaining
+assert unpickled == remaining
+
+
+changed_iter = iter(sparse)
+sparse.remove(next(changed_iter))
+assert operator.length_hint(changed_iter) == 0
+assert_raises(RuntimeError, next, changed_iter)
