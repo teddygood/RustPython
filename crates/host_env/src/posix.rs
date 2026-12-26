@@ -1197,9 +1197,11 @@ fn setup_child_fds_impl<Fd: AsRawFd>(
     }
     nix::unistd::close(errpipe_read).map_err(std::io::Error::from)?;
 
+    // Temporary duplicates must close on exec. Only the final stdio
+    // descriptors installed by dup_into_stdio should be inherited.
     let c2pwrite = if c2pwrite == 0 {
         let dup = dup_raw(c2pwrite)?;
-        set_inheritable(dup.as_fd(), true)?;
+        set_inheritable(dup.as_fd(), false)?;
         dup.into_raw_fd()
     } else {
         c2pwrite
@@ -1208,7 +1210,7 @@ fn setup_child_fds_impl<Fd: AsRawFd>(
     let mut errwrite = errwrite;
     while errwrite == 0 || errwrite == 1 {
         let dup = dup_raw(errwrite)?;
-        set_inheritable(dup.as_fd(), true)?;
+        set_inheritable(dup.as_fd(), false)?;
         errwrite = dup.into_raw_fd();
     }
 

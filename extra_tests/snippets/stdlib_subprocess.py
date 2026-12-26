@@ -108,3 +108,41 @@ if is_unix:
         thread.join()
     assert outputs == [b"before child\ntest\n", b"test\n"]
     assert forks == ["before", "parent"]
+
+    # Remapping fd 0 requires a temporary duplicate before replacing stdin.
+    # A leaked duplicate keeps the pipe open even after the child closes it.
+    def check_remapped_pipe(output):
+        reader, writer = os.pipe()
+        saved = os.dup(0)
+        inheritable = os.get_inheritable(0)
+        try:
+            try:
+                os.dup2(writer, 0)
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"import os; os.close({output}); os.write({3 - output}, b'x'); os.read(0, 1)",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=0 if output == 1 else subprocess.PIPE,
+                    stderr=0 if output == 2 else subprocess.PIPE,
+                    close_fds=False,
+                )
+            finally:
+                os.dup2(saved, 0, inheritable=inheritable)
+                os.close(saved)
+                os.close(writer)
+
+            with child:
+                # The child stays alive until we close its stdin.
+                ready = child.stderr if output == 1 else child.stdout
+                assert ready.read(1) == b"x"
+                os.set_blocking(reader, False)
+                assert os.read(reader, 1) == b""
+            assert child.returncode == 0
+        finally:
+            os.close(reader)
+
+    check_remapped_pipe(1)
+    check_remapped_pipe(2)
