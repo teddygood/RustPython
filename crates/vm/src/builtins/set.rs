@@ -1789,14 +1789,15 @@ impl TryFromObject for PyRef<PyAnySet> {
     }
 }
 
-#[derive(Traverse)]
+#[derive(Clone, Traverse)]
 struct SetIterState {
     set: Option<PyRef<PyAnySet>>,
     #[pytraverse(skip)]
-    position: usize,
-    // Table positions include deleted entries. This counts only yielded keys.
+    size: DictSize,
     #[pytraverse(skip)]
-    yielded: usize,
+    position: usize,
+    #[pytraverse(skip)]
+    remaining: usize,
     /// Whether the set was found to have changed, which `setiter_iternext()`
     /// records by writing a size no set can have. Sticky: what it makes the
     /// iterator answer, it answers from then on.
@@ -1804,10 +1805,62 @@ struct SetIterState {
     changed: bool,
 }
 
+type SetIterStep = (
+    Result<Option<PyObjectRef>, dict_inner::DictChanged>,
+    Option<PyRef<PyAnySet>>,
+);
+
+impl SetIterState {
+    fn length_hint(&self) -> usize {
+        // `setiter_len()` answers for a set it can no longer walk with nothing,
+        // comparing the size it captured against the set's own every time it is
+        // asked.
+        match &self.set {
+            Some(set) if !self.changed && set.as_inner().content.size() == self.size => {
+                self.remaining
+            }
+            _ => 0,
+        }
+    }
+
+    fn step(&mut self) -> SetIterStep {
+        let Some(set) = &self.set else {
+            return (Ok(None), None);
+        };
+        if self.changed {
+            // The set is not looked at again once it has been found to
+            // change: an iterator that has raised keeps raising.
+            return (Err(dict_inner::DictChanged), None);
+        }
+
+        match set
+            .as_inner()
+            .content
+            .next_entry_checked(self.position, &self.size, |key, ()| key.to_owned())
+        {
+            Ok(Some((position, key))) => {
+                self.position = position;
+                // A same-size rebuild can expose more keys past the cursor.
+                self.remaining = self.remaining.saturating_sub(1);
+                (Ok(Some(key)), None)
+            }
+            Ok(None) => (Ok(None), self.set.take()),
+            Err(error) => {
+                self.changed = true;
+                (Err(error), None)
+            }
+        }
+    }
+}
+
+// Finish after unlocking so releasing the set can safely run finalizers.
+fn finish_set_iter_step(step: SetIterStep, vm: &VirtualMachine) -> PyResult<Option<PyObjectRef>> {
+    let (result, _released) = step;
+    result.map_err(|_| vm.new_runtime_error("Set changed size during iteration"))
+}
+
 #[pyclass(module = false, name = "set_iterator", traverse, clear = false)]
 pub(crate) struct PySetIterator {
-    #[pytraverse(skip)]
-    size: DictSize,
     internal: PyMutex<SetIterState>,
 }
 
@@ -1827,44 +1880,16 @@ impl PyPayload for PySetIterator {
 
 impl PySetIterator {
     fn new(set: PyRef<PyAnySet>) -> Self {
+        let size = set.as_inner().content.size();
         Self {
-            size: set.as_inner().content.size(),
             internal: PyMutex::new(SetIterState {
                 set: Some(set),
+                remaining: size.used,
+                size,
                 position: 0,
-                yielded: 0,
                 changed: false,
             }),
         }
-    }
-
-    fn remaining_keys(&self) -> Vec<PyObjectRef> {
-        let (set, start, changed) = {
-            let internal = self.internal.lock();
-            let Some(set) = &internal.set else {
-                return Vec::new();
-            };
-            (set.clone(), internal.position, internal.changed)
-        };
-        let content = &set.as_inner().content;
-        let mut remaining = Vec::new();
-        if !changed {
-            // Deleted entries can move even when the layout check still passes.
-            // Walk from the same table position that next() would use.
-            let mut position = start;
-            loop {
-                match content.next_entry_checked(position, &self.size, |key, ()| key.to_owned()) {
-                    Ok(Some((next, key))) => {
-                        remaining.push(key);
-                        position = next;
-                    }
-                    Ok(None) => return remaining,
-                    Err(dict_inner::DictChanged) => break,
-                }
-            }
-        }
-        // Preserve reduction's snapshot behavior after detected mutation.
-        content.keys().into_iter().skip(start).collect()
     }
 }
 
@@ -1872,62 +1897,30 @@ impl PySetIterator {
 impl Py<PySetIterator> {
     #[pymethod]
     fn __length_hint__(&self) -> usize {
-        // `setiter_len()` answers for a set it can no longer walk with nothing,
-        // comparing the size it captured against the set's own every time it is
-        // asked.
-        let internal = self.internal.lock();
-        if !internal.changed
-            && let Some(set) = &internal.set
-            && set.as_inner().content.size() == self.size
-        {
-            self.size.used.saturating_sub(internal.yielded)
-        } else {
-            0
-        }
+        self.internal.lock().length_hint()
     }
 
     #[pymethod]
-    fn __reduce__(
-        zelf: PyRef<PySetIterator>,
-        vm: &VirtualMachine,
-    ) -> PyResult<(PyObjectRef, (PyObjectRef,))> {
-        let iter = builtins_iter(vm)?;
-        let remaining = zelf.remaining_keys();
-        Ok((iter, (vm.ctx.new_list(remaining).into(),)))
+    fn __reduce__(&self, vm: &VirtualMachine) -> PyResult<(PyObjectRef, (PyObjectRef,))> {
+        // Advance a snapshot so reduction leaves the original iterator state alone.
+        let mut state = self.internal.lock().clone();
+        let mut keys = Vec::new();
+        while let Some(key) = finish_set_iter_step(state.step(), vm)? {
+            keys.push(key);
+        }
+        let list = vm.ctx.new_list(keys);
+        Ok((builtins_iter(vm)?, (list.into(),)))
     }
 }
 
 impl SelfIter for PySetIterator {}
 impl IterNext for PySetIterator {
     fn next(zelf: &crate::Py<Self>, vm: &VirtualMachine) -> PyResult<PyIterReturn> {
-        let mut internal = zelf.internal.lock();
-        let Some(set) = &internal.set else {
-            return Ok(PyIterReturn::StopIteration(None));
-        };
-        if !internal.changed {
-            let entry = set.as_inner().content.next_entry_checked(
-                internal.position,
-                &zelf.size,
-                |key, ()| key.to_owned(),
-            );
-            match entry {
-                Err(dict_inner::DictChanged) => internal.changed = true,
-                Ok(Some((position, key))) => {
-                    internal.position = position;
-                    internal.yielded += 1;
-                    return Ok(PyIterReturn::Return(key));
-                }
-                Ok(None) => {
-                    let released = internal.set.take();
-                    drop(internal);
-                    // The set can run finalizers when released.
-                    drop(released);
-                    return Ok(PyIterReturn::StopIteration(None));
-                }
-            }
+        let step = zelf.internal.lock().step();
+        match finish_set_iter_step(step, vm)? {
+            Some(key) => Ok(PyIterReturn::Return(key)),
+            None => Ok(PyIterReturn::StopIteration(None)),
         }
-        drop(internal);
-        Err(vm.new_runtime_error("Set changed size during iteration"))
     }
 }
 
